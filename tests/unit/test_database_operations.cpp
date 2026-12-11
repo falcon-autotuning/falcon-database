@@ -1,6 +1,8 @@
 #include "DatabaseTestFixture.hpp"
 #include <chrono>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <optional>
 using namespace falcon::database;
 using namespace falcon::database::test;
 
@@ -16,7 +18,7 @@ TEST_F(DatabaseOperationsTest, InsertAndRetrieve) {
       std::chrono::system_clock::now().time_since_epoch().count());
   dchar.state = std::make_optional<std::string>("tuned");
   dchar.unit_name = std::make_optional<std::string>("mV");
-  dchar.characteristic = (150.5);
+  dchar.characteristic = 150.5;
   dchar.uncertainty = std::make_optional<double>(0.02);
 
   db_->insert(dchar);
@@ -194,4 +196,96 @@ TEST_F(DatabaseOperationsTest, Count) {
     db_->insert(dchar);
   }
   EXPECT_EQ(db_->count(), 7);
+}
+
+TEST_F(DatabaseOperationsTest, LargeJsonCharacteristicRoundTrip100KB) {
+  constexpr size_t target_size = 100 * 1024;
+
+  nlohmann::json payload;
+  payload["type"] = "stress_test";
+  payload["version"] = 1;
+  payload["data"] = nlohmann::json::array();
+
+  // Generate ~100KB of deterministic content.
+  int index = 0;
+  while (payload.dump().size() < target_size) {
+    payload["data"].push_back({{"index", index},
+                               {"name", "sensor_transition_measurement"},
+                               {"value", index * 0.01},
+                               {"text", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                        "abcdefghijklmnopqrstuvwxyz"
+                                        "0123456789"}});
+    ++index;
+  }
+  DeviceCharacteristic dchar;
+  dchar.scope = "json_stress";
+  dchar.name = "large_json_blob";
+  dchar.hash = std::string("100kb_json");
+  dchar.characteristic = payload;
+
+  db_->insert(dchar);
+
+  auto retrieved = db_->get_by_name("large_json_blob");
+  ASSERT_TRUE(retrieved.has_value());
+
+  EXPECT_EQ(retrieved->characteristic, payload);
+
+  EXPECT_TRUE(retrieved->characteristic.is_object());
+  EXPECT_EQ(retrieved->characteristic["type"], "stress_test");
+  EXPECT_EQ(retrieved->characteristic["version"], 1);
+  EXPECT_TRUE(retrieved->characteristic["data"].is_array());
+}
+
+TEST_F(DatabaseOperationsTest, LargeJsonCharacteristicMultipleRoundTrips) {
+  constexpr int kEntries = 50;
+
+  for (int i = 0; i < kEntries; ++i) {
+    nlohmann::json payload;
+    payload["id"] = i;
+    payload["data"] = std::string(100 * 1024, 'A' + (i % 26));
+
+    DeviceCharacteristic dchar;
+    dchar.scope = "stress";
+    dchar.name = "blob_" + std::to_string(i);
+    dchar.characteristic = payload;
+
+    db_->insert(dchar);
+  }
+
+  EXPECT_EQ(db_->count(), kEntries);
+
+  for (int i = 0; i < kEntries; ++i) {
+    auto result = db_->get_by_name("blob_" + std::to_string(i));
+
+    ASSERT_TRUE(result.has_value());
+
+    EXPECT_TRUE(result->characteristic.is_object());
+
+    EXPECT_EQ(result->characteristic["id"], i);
+  }
+}
+TEST_F(DatabaseOperationsTest, LargeSerializedJsonStringRoundTrip100KB) {
+  nlohmann::json payload;
+  payload["type"] = "stress_test";
+  payload["data"] = std::string(100 * 1024, 'X');
+
+  const std::string serialized = payload.dump();
+
+  DeviceCharacteristic dchar;
+  dchar.scope = "json_stress";
+  dchar.name = "serialized_json_string";
+  dchar.characteristic = serialized;
+
+  db_->insert(dchar);
+
+  auto retrieved = db_->get_by_name("serialized_json_string");
+
+  ASSERT_TRUE(retrieved.has_value());
+
+  ASSERT_TRUE(retrieved->characteristic.is_string());
+
+  EXPECT_EQ(retrieved->characteristic.get<std::string>(), serialized);
+
+  EXPECT_EQ(nlohmann::json::parse(retrieved->characteristic.get<std::string>()),
+            payload);
 }
